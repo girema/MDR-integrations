@@ -29,14 +29,23 @@ class IncidentSyncTests(unittest.TestCase):
         ]
         self.mdr = Mock()
         self.mdr.get_incidents_list.side_effect = self.list_incidents
+        self.mdr.get_incidents_count.side_effect = lambda **query: {
+            'count': len(self.matching_incidents(**query))
+        }
         self.mdr.get_incidents_history.return_value = []
 
-    def list_incidents(self, *, page, page_size, min_update_time, sort):
+    def matching_incidents(self, min_update_time, max_update_time=float('inf')):
+        return sorted(
+            (
+                incident for incident in self.incidents
+                if min_update_time <= incident['update_time'] <= max_update_time
+            ),
+            key=lambda incident: incident['update_time'],
+        )
+
+    def list_incidents(self, *, page, page_size, sort, **query):
         self.assertEqual(sort, 'update_time:asc')
-        matches = [
-            incident for incident in self.incidents
-            if incident['update_time'] >= min_update_time
-        ]
+        matches = self.matching_incidents(**query)
         start = (page - 1) * page_size
         return matches[start:start + page_size]
 
@@ -65,6 +74,56 @@ class IncidentSyncTests(unittest.TestCase):
             {incident['incident_id'] for incident in self.incidents},
         )
         self.assertEqual(self.mdr.get_incidents_history.call_count, 11)
+
+    def test_move_from_full_timestamp_bucket_does_not_skip_later_incident(self):
+        (self.root / '.access_token').touch()
+        self.incidents = [
+            dict(incident_id=key, incident_number=index, creation_time=stamp, update_time=stamp)
+            for index, (key, stamp) in enumerate([('A', 100), ('B', 100), ('C', 101), ('D', 102)])
+        ]
+        self.cursor.write_text(json.dumps({
+            'timestamp': 100, 'incident_ids': ['A', 'B'], 'history_since': 99,
+        }))
+
+        def move_after_first_page(**kwargs):
+            results = self.list_incidents(**kwargs)
+            self.incidents[0] = {**self.incidents[0], 'update_time': 103}
+            return results
+
+        self.mdr.get_incidents_list.side_effect = move_after_first_page
+        sync = self.make_sync()
+        sync.max_incidents_at_time = 2
+        sync.get_incidents()
+        staged = [json.loads(path.read_text())['incident_id']
+                  for path in self.root.glob('*_update_incident_*.json')]
+        self.assertCountEqual(staged, ['C', 'D'])
+
+    def test_full_timestamp_bucket_drains_across_polls(self):
+        (self.root / '.access_token').touch()
+        self.incidents = [
+            {**incident, 'creation_time': 101, 'update_time': 101}
+            for incident in self.incidents
+        ]
+        for _ in range(3):
+            self.make_sync().get_incidents()
+        self.assertEqual(len(list(self.root.glob('*_new_incident_*.json'))), 11)
+        self.assertEqual(self.mdr.get_incidents_history.call_count, 11)
+
+    def test_history_keeps_paging_after_short_page(self):
+        (self.root / '.access_token').touch()
+        self.incidents = self.incidents[:1]
+        first, second = {'changed_at': 100}, {'changed_at': 101}
+        self.mdr.get_incidents_history.side_effect = [[first], [second], []]
+        self.make_sync().get_incidents()
+        staged = next(self.root.glob('*_incident_updates_*.json'))
+        self.assertEqual(json.loads(staged.read_text()), [
+            {**first, 'incident_id': 'id-0'},
+            {**second, 'incident_id': 'id-0'},
+        ])
+        self.assertEqual(
+            [call.kwargs['page'] for call in self.mdr.get_incidents_history.call_args_list],
+            [1, 2, 3],
+        )
 
     def test_history_failure_keeps_existing_cursor(self):
         (self.root / '.access_token').touch()
