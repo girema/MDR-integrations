@@ -5,6 +5,8 @@ import urllib3
 import logging
 from typing import Optional, Dict, Any, List
 
+HTTP_TIMEOUT = (5, 30)
+
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 
@@ -34,7 +36,7 @@ class KUMA_API:
         }
         """
         url = self.url + self.INCIDENT_GET_PATH
-        result = self.session.get(url = url, params = params)
+        result = self.session.get(url = url, params = params, timeout=HTTP_TIMEOUT)
         return result
 
 
@@ -79,7 +81,7 @@ class KUMA_API:
         }
         """
         url = self.url + self.INCIDENT_CREATE_PATH
-        result = self.session.post(url = url, json = incident_data)
+        result = self.session.post(url = url, json = incident_data, timeout=HTTP_TIMEOUT)
         return result
     
     def create_incident_comment(self, data: Dict[str, Any] ):
@@ -91,5 +93,5 @@ class KUMA_API:
         }
         """
         url = self.url + self.INCIDENT_COMMENT_PATH
-        result = self.session.post(url = url, json = data)
+        result = self.session.post(url = url, json = data, timeout=HTTP_TIMEOUT)
         return result

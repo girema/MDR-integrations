@@ -1,86 +1,69 @@
-import yaml
-import time
 import logging
-import jwt
-import datetime
-from typing import Optional, Dict, Any, List
+import time
+from typing import Any, Dict
 
+import jwt
+from requests import RequestException
+
+from src.atomic_file import write_atomic
 from src.mdr_api import MDRConsole
 
-class TokenUpdater():
 
+class TokenUpdater:
     def __init__(self, config: Dict[str, Any]) -> None:
-        api_url = config.get('api_url')
-        client_id = config.get('client_id')
-        ssl_cert = config.get('ssl_cert')
         self.timeout = config['token_updater'].get('timeout', 600)
         self.token_dir = config.get('token_dir', 'conf')
-        self.mdr = MDRConsole(api_url = api_url, client_id = client_id, ssl_cert = ssl_cert)
+        self.mdr = MDRConsole(
+            api_url=config.get('api_url'),
+            client_id=config.get('client_id'),
+            ssl_cert=config.get('ssl_cert'),
+        )
 
     def run(self, logging_queue, logging_configurer) -> None:
         logging_configurer(logging_queue)
         self.logger = logging.getLogger(__name__)
         self.logger.info('started')
         while True:
-            
-            # check if refresh token is actual or it's needed to be updated
-            refresh_token = self.read_refresh_token()
-            if refresh_token:
-                refresh_token_exp = jwt.decode(refresh_token, options={"verify_signature": False}).get("exp")
-                self.logger.info(f'refresh_token expiration time: {datetime.datetime.fromtimestamp(refresh_token_exp)}')
-                if (refresh_token_exp - self.timeout) > time.time():
-                    self.logger.info(f'refresh_token is actual')
-                else:
-                    self.logger.error(f'You should update {self.token_dir}/.refresh_token. Please take it from MDR Console (https://support.kaspersky.com/MDR/en-US/204468.htm).')
+            if self.refresh_if_needed():
+                time.sleep(self.timeout)
             else:
-                self.logger.error(f'You should fill {self.token_dir}/.refresh_token. Please take it from MDR Console (https://support.kaspersky.com/MDR/en-US/204468.htm).')
+                time.sleep(min(self.timeout, 30))
 
-            # check if access token is actual or it's needed to be updated
-            access_token = self.read_access_token()
-            need_update_access_token = False
-            if access_token:
-                access_token_exp = jwt.decode(access_token, options={"verify_signature": False}).get("exp")
-                self.logger.info(f'access_token expiration time: {datetime.datetime.fromtimestamp(access_token_exp)}')
-                if (access_token_exp - self.timeout) > time.time():
-                    self.logger.info(f'access_token is actual')
-                else:
-                    need_update_access_token = True
-            else:
-                need_update_access_token = True
-
-            if need_update_access_token:
-                refresh_token = self.read_refresh_token()
-                access_token, refresh_token = self.update_token(refresh_token)
-                self.write_access_token(access_token)
-                self.write_refresh_token(refresh_token)
-
-            self.logger.info('tokens updating finished')
-            time.sleep(self.timeout)
-
-    def read_refresh_token(self):
-        with open(f'{self.token_dir}/.refresh_token', 'r') as f:
-            refresh_token = f.read().strip()
-        return refresh_token
-
-    def read_access_token(self):
-        with open(f'{self.token_dir}/.access_token', 'r') as f:
-            access_token = f.read().strip()
-        return access_token
-    
-    def write_refresh_token(self, refresh_token):
-        with open(f'{self.token_dir}/.refresh_token', 'w') as f:
-            f.write(refresh_token)
-    
-    def write_access_token(self, access_token):
-        with open(f'{self.token_dir}/.access_token', 'w') as f:
-            f.write(access_token)
-
-    def update_token(self, refresh_token) -> None:
-        refresh_token = self.read_refresh_token()
-        access_token = ''
+    def read_token(self, name):
         try:
-            access_token, refresh_token = self.mdr.get_access_token(refresh_token)
-        except Exception as e:
-            self.logger.error('Error while refreshing the access token')
-            return access_token, refresh_token
-        return access_token, refresh_token
+            with open(f'{self.token_dir}/.{name}_token', encoding='utf-8') as token_file:
+                return token_file.read().strip()
+        except FileNotFoundError:
+            return ''
+
+    @staticmethod
+    def expiration(token):
+        # The server validates the token. This only reads its refresh schedule.
+        try:
+            expires = jwt.decode(token, options={'verify_signature': False}).get('exp')
+            return float(expires)
+        except (jwt.InvalidTokenError, TypeError, ValueError, OverflowError):
+            return 0
+
+    def refresh_if_needed(self):
+        try:
+            if self.expiration(self.read_token('access')) > time.time() + self.timeout:
+                return True
+            current_refresh_token = self.read_token('refresh')
+            if not current_refresh_token:
+                self.logger.error('Missing MDR refresh token in %s/.refresh_token', self.token_dir)
+                return False
+            access_token, refresh_token = self.mdr.get_access_token(current_refresh_token)
+            if not isinstance(access_token, str) or not access_token.strip():
+                raise ValueError('empty access token')
+            if not isinstance(refresh_token, str) or not refresh_token.strip():
+                raise ValueError('empty refresh token')
+
+            # Persist the rotated credential first so a restart can renew access.
+            write_atomic(f'{self.token_dir}/.refresh_token', refresh_token, text=True)
+            write_atomic(f'{self.token_dir}/.access_token', access_token, text=True)
+        except (RequestException, OSError, TypeError, ValueError, KeyError) as error:
+            self.logger.warning('MDR token refresh failed (%s); will retry', type(error).__name__)
+            return False
+        self.logger.info('MDR access token refreshed')
+        return True
