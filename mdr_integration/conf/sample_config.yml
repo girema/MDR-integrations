@@ -14,7 +14,7 @@ mdr_sync:
         incident:
             enable: false
             timeout: 60  # default 60
-            max_incidents_at_time: 10  # how many incidents can be synced at a time. This parameter prevents a flood scenario.
+            max_incidents_at_time: 10  # maximum incidents staged per poll; remaining incidents are picked up on later polls
             download_attachments_size_limit: 1000000  # max file size in bytes
             exclude_author: John Connor  # usually it's you own username. It's needed to prevent pulling your own comments
             filter:  # please visit API documentation to fill this settings correctly. https://support.kaspersky.com/MDR/RestAPI/REST_API_doc.html#tag/Incidents/paths/~1v1~1{client_id}~1incidents~1list/post

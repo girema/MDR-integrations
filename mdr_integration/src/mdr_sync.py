@@ -3,6 +3,8 @@ import json
 import time
 import re
 import logging
+import os
+import tempfile
 from typing import Optional, Dict, Any, List, Union
 
 from src.mdr_api import MDRConsole
@@ -28,7 +30,9 @@ class MDRSync():
         self.download_attachments_size_limit = config['mdr_sync']['modules']['incident'].get('download_attachments_size_limit')
         self.exclude_author = config['mdr_sync']['modules']['incident'].get('exclude_author')
         self.mdr = MDRConsole(api_url = api_url, client_id = client_id, access_token = self.access_token, ssl_cert = ssl_cert)
-        self.max_incidents_at_time = config['mdr_sync']['modules']['incident'].get('max_incidents_at_time')
+        self.max_incidents_at_time = int(config['mdr_sync']['modules']['incident'].get('max_incidents_at_time', 10))
+        if self.max_incidents_at_time < 1:
+            raise ValueError("max_incidents_at_time must be positive")
         self.enable_incident = config['mdr_sync']['modules']['incident'].get('enable', False)
         self.enable_asset = config['mdr_sync']['modules']['asset'].get('enable', False)
         self.asset_output_format = config['mdr_sync']['modules']['asset'].get('output_format', 'json')
@@ -40,47 +44,83 @@ class MDRSync():
         return access_token
 
 
-    def set_last_check(self, last_check: int) -> None:
-        with open(f'{self.token_dir}/.last_check', 'w') as f:
-            f.write(str(last_check))
+    @staticmethod
+    def write_atomic(path, data, file_extension='json'):
+        directory = os.path.dirname(path)
+        with tempfile.NamedTemporaryFile(
+            mode='w', encoding='utf-8', dir=directory, delete=False
+        ) as output:
+            try:
+                if file_extension == 'csv':
+                    output.write(data)
+                else:
+                    json.dump(data, output)
+                output.flush()
+                os.fsync(output.fileno())
+                output.close()
+                os.replace(output.name, path)
+            finally:
+                if os.path.exists(output.name):
+                    os.unlink(output.name)
 
-    
-    def get_last_check(self) -> int:
+    def get_last_check(self):
         try:
-            with open(f'{self.token_dir}/.last_check', 'r') as f:
-                last_check = f.read()
-        except:
-            last_check = 0
-            self.set_last_check(last_check)
-        return int(last_check)
+            with open(f'{self.token_dir}/.last_check', encoding='utf-8') as checkpoint:
+                value = checkpoint.read().strip()
+        except FileNotFoundError:
+            value = ''
+        state = json.loads(value) if value else 0
+        if isinstance(state, int):
+            return {'timestamp': state + 1, 'incident_ids': [], 'history_since': state}
+        return state
 
+    def get_incidents(self):
+        state = self.get_last_check()
+        timestamp = state['timestamp']
+        incident_ids = set(state['incident_ids'])
+        # Keep the same history lower bound until the current backlog is drained.
+        history_since = state['history_since']
+        page_size = min(self.max_incidents_at_time, 100)
+        query = dict(self.incident_filter or {})
+        query.update(min_update_time=timestamp, page_size=page_size, sort='update_time:asc')
+        page = 1
+        processed = 0
 
-    def get_incidents(self) -> Optional[str]:
-        last_check = self.get_last_check()
-        current_last_check = last_check
-        kwargs = self.incident_filter
-        kwargs['min_update_time'] = last_check + 1
-        # get count of incidents by filter
-        try:
-            incidents_count = self.mdr.get_incidents_count(**kwargs)['count']
-        except Exception as e:
-            self.logger.exception('Error while getting incidents count')
-            return
-        if incidents_count > self.max_incidents_at_time:
-            self.logger.error(f'Too many incidents are going to be received: {incidents_count} > {self.max_incidents_at_time}')
-            return f'Too many incidents are going to be received: {incidents_count} > {self.max_incidents_at_time}'
-        try:
-            incident_list = self.mdr.get_incidents_list(**kwargs)
-        except Exception as e:
-            self.logger.exception('Error while getting incident list')
-            return
-        for incident in incident_list:
-            # identify updates and push them to data directory
-            self.parse_incident_updates(incident, current_last_check)
-            # update last_check parameter based on the latest appeared incident
-            if incident['update_time'] > last_check:
-                last_check = incident['update_time']
-        self.set_last_check(last_check)
+        while True:
+            try:
+                incidents = self.mdr.get_incidents_list(page=page, **query)
+                for incident in incidents:
+                    update_time = incident['update_time']
+                    incident_id = incident['incident_id']
+                    if update_time < timestamp or (
+                        update_time == timestamp and incident_id in incident_ids
+                    ):
+                        continue
+                    self.parse_incident_updates(incident, history_since)
+                    if update_time > timestamp:
+                        timestamp = update_time
+                        incident_ids.clear()
+                    incident_ids.add(incident_id)
+                    self.write_atomic(f'{self.token_dir}/.last_check', {
+                        'timestamp': timestamp,
+                        'incident_ids': sorted(incident_ids),
+                        'history_since': history_since,
+                    })
+                    processed += 1
+                    if processed == self.max_incidents_at_time:
+                        return
+                if len(incidents) < page_size:
+                    if timestamp - 1 > history_since:
+                        self.write_atomic(f'{self.token_dir}/.last_check', {
+                            'timestamp': timestamp,
+                            'incident_ids': sorted(incident_ids),
+                            'history_since': max(history_since, timestamp - 1),
+                        })
+                    return
+                page += 1
+            except Exception:
+                self.logger.exception('Error while fetching or staging MDR incidents')
+                return
 
 
     def get_comments(self, incident_id: str) -> Optional[str]:
@@ -102,42 +142,38 @@ class MDRSync():
             f.write(content)
             self.logger.info(f'file {filename} has been written to {self.data_dir}/files/{attachment_id}_{filename}')
 
-    def incident_history(self, incident_id: str, min_record_time: int) -> Dict[str, Any]:
+    def incident_history(self, incident_id: str, min_record_time: int) -> List[Dict[str, Any]]:
         kwargs = {
             'entity_type_page_size': 100,
             'ignore_self': True,
             'incident_id': incident_id,
             'min_record_time': min_record_time
         }
-        try:
-            history = self.mdr.get_incidents_history(**kwargs)
-        except Exception as e:
-            self.logger.exception('Error while getting incidents history')
-            return
-        return history
+        return self.mdr.get_incidents_history(**kwargs)
 
-    def parse_incident_updates(self, incident_data: Dict[str, Any], last_check: int) -> Dict[str, Any]:
+    def parse_incident_updates(self, incident_data: Dict[str, Any], last_check: int) -> None:
         incident_id = incident_data['incident_id']
         incident_number = incident_data['incident_number']
         creation_time = incident_data['creation_time']
         update_time = incident_data['update_time']
-        attachments = incident_data.get('attachments')
-        incident_data.pop('attachments')
-        comments = incident_data.get('comments')
-        incident_data.pop('comments')
-        responses = incident_data.get('responses')
-        incident_data.pop('responses')
+        incident_data = incident_data.copy()
+        attachments = incident_data.pop('attachments', []) or []
+        comments = incident_data.pop('comments', []) or []
+        responses = incident_data.pop('responses', []) or []
+        history = self.incident_history(incident_id, last_check)
+        if not isinstance(history, list):
+            raise ValueError('MDR incident history must be a list')
+        file_id = str(incident_id).encode('utf-8').hex()
         # Check if it's the new incident
         if creation_time == update_time or creation_time > last_check:
             self.logger.info(f'new incident found. incident_id = {incident_id}, creation_time = {creation_time}')
-            self.push_updates('new_incident', creation_time, incident_data)
+            self.push_updates(f'new_incident_{file_id}', creation_time, incident_data)
         # Check if there is any updates of incident
         if update_time > last_check:
-            history = self.incident_history(incident_id, last_check)
             self.logger.info(f'incident update found. incident_id = {incident_id}, update_time = {update_time}')
-            self.push_updates('update_incident', update_time, incident_data)
+            self.push_updates(f'update_incident_{file_id}', update_time, incident_data)
             self.logger.info(f'incident update details found. incident_id = {incident_id}, incident_nymber = {str(incident_number)}, update_time = {update_time}')
-            self.push_updates(f'incident_updates_{str(incident_number)}', last_check, history)
+            self.push_updates(f'incident_updates_{incident_number}_{file_id}', update_time, history)
         # Check updates in attachments
         for attachment in attachments: 
             if attachment['creation_time'] > last_check:  # attachment['was_read'] == False
@@ -277,13 +313,9 @@ class MDRSync():
     def push_updates(self, update_type: str, timestamp: int, data: Dict[str, Any], file_extension: str = 'json') -> None:
         timestamp = str(timestamp)
         filename = f'{timestamp}_{update_type}.{file_extension}'
-        with open(f'{self.data_dir}/{filename}', 'w') as f:
-            if file_extension == 'csv':
-                f.write(data)
-            else:
-                json.dump(data, f)
-            self.logger.info(f'An update has been writen to {filename}')
-    
+        self.write_atomic(f'{self.data_dir}/{filename}', data, file_extension)
+        self.logger.info(f'An update has been written to {filename}')
+
 
     def run(self, logging_queue, logging_configurer):
         logging_configurer(logging_queue)

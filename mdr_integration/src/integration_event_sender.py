@@ -107,6 +107,7 @@ class EventSender():
     CONSUMER_NAME = 'event_sender'
 
     def __init__(self, config):
+        self.socket_timeout = 10
         dst_host = config['event_sender'].get('destination_host')
         dst_port = int(config['event_sender'].get('destination_port'))
         self.server_address = (dst_host, dst_port)
@@ -162,7 +163,7 @@ class EventSender():
     def send_TCP(self, sock, events):
         sock.connect(self.server_address)
         for event in events:
-            sock.send(event.encode() + b'\n')
+            sock.sendall(event.encode() + b'\n')
 
     def send_UDP(self, sock, events):
         for event in events:
@@ -196,6 +197,7 @@ class EventSender():
         if events:
             sock_type = socket.SOCK_STREAM if self.protocol == 'tcp' else socket.SOCK_DGRAM
             with closing(socket.socket(socket.AF_INET, sock_type)) as sock:
+                sock.settimeout(self.socket_timeout)
                 self.send_to(sock, events)
 
         for update_file in matched_files:
@@ -325,8 +327,12 @@ class EventSender():
 
             if self.enable_incident and incident_timeout_cur <= 0:
                 self.logger.info('starting to process new updates..')
-                self.process_updates()
-                self.logger.info('MDR updates are processed')
+                try:
+                    self.process_updates()
+                except OSError:
+                    self.logger.exception('Unable to forward MDR events; will retry next poll')
+                else:
+                    self.logger.info('MDR updates are processed')
                 incident_timeout_cur = self.incident_timeout
             
             if self.enable_asset and asset_timeout_cur <= 0:
