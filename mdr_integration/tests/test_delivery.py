@@ -8,6 +8,7 @@ from unittest.mock import Mock
 
 from src.integration_event_sender import EventSender
 from src.mdr_sync import MDRSync
+from src.integration_kuma import KUMA
 
 
 class IncidentSyncTests(unittest.TestCase):
@@ -100,6 +101,86 @@ class EventSenderTests(unittest.TestCase):
             with connection, connection.makefile('rb') as stream:
                 connection.settimeout(2)
                 self.assertEqual(stream.read(), 'incident\nfollow-up ✓\n'.encode())
+
+
+class KumaUpdateTests(unittest.TestCase):
+    def test_timestamp_ties_keep_each_update_in_input_order(self):
+        kuma = KUMA.__new__(KUMA)
+        kuma.update_incident_details = Mock(return_value=True)
+        kuma.update_incident_comment = Mock(return_value=True)
+        first, second = {'text': 'first'}, {'text': 'second'}
+        self.assertTrue(kuma.update_incident([
+            {'changed_at': 2, 'entity': {'incident_comment': first}},
+            {'changed_at': 2, 'entity': {'incident_comment': second}},
+            {'changed_at': 1, 'entity': {'incident_details': {'incident_number': 42}}},
+        ]))
+        self.assertEqual(
+            [call.args for call in kuma.update_incident_comment.call_args_list],
+            [(first, 42), (second, 42)],
+        )
+
+
+class SyslogFormattingTests(unittest.TestCase):
+    def make_sender(self, directory, event_format='cef'):
+        sender = EventSender({
+            'token_dir': str(directory),
+            'data_dir': str(directory),
+            'event_sender': {
+                'destination_host': '127.0.0.1',
+                'destination_port': 515,
+                'format': event_format,
+                'modules': {'incident': {'enable': True}, 'asset': {}},
+            },
+        })
+        sender.logger = logging.getLogger(__name__)
+        sender.send_to = Mock()
+        return sender
+
+    def test_incident_and_follow_up_share_id_in_each_format(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for event_format in ('raw', 'cef', 'leef'):
+                with self.subTest(event_format=event_format):
+                    sender = self.make_sender(directory, event_format)
+                    for kind in ('incident_comment', 'incident_response', 'incident_attachment'):
+                        follow_up = {'entity': {kind: {}}}
+                        update = sender.build_event(follow_up, 'incident_updates', 'parent')
+                        initial = sender.build_event({'incident_id': 'parent'}, 'new_incident')
+                        for message in (initial, update):
+                            if event_format == 'raw':
+                                self.assertEqual(json.loads(message)['incident_id'], 'parent')
+                            else:
+                                self.assertIn('inc_id=parent', message)
+                        self.assertNotIn('incident_id', follow_up)
+
+    def test_malformed_record_stays_pending_without_resending_valid_record(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / '100_incident_updates_42_706172656e74.json'
+            valid = {'entity': {'incident_comment': {'text': 'valid'}}}
+            path.write_text(json.dumps([valid, {'entity': None}]))
+            sender = self.make_sender(directory)
+            with self.assertLogs(level='WARNING'):
+                sender.process_updates()
+            self.assertIn('inc_id=parent', sender.send_to.call_args.args[1][0])
+            self.assertNotIn(path.name, sender.processed_files)
+            restarted = self.make_sender(directory)
+            with self.assertLogs(level='WARNING'):
+                restarted.process_updates()
+            restarted.send_to.assert_not_called()
+
+            path.write_text(json.dumps([valid, {'entity': {'incident_comment': {'text': 'fixed'}}}]))
+            restarted.process_updates()
+            messages = restarted.send_to.call_args.args[1]
+            self.assertEqual(len(messages), 1)
+            self.assertIn('text=fixed', messages[0])
+            self.assertIn(path.name, restarted.processed_files)
+
+    def test_legacy_comment_only_file_uses_incident_number(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / '100_incident_updates_42.json'
+            path.write_text(json.dumps([{'entity': {'incident_comment': {'text': 'legacy'}}}]))
+            sender = self.make_sender(directory)
+            sender.process_updates()
+            self.assertIn('inc_n=42', sender.send_to.call_args.args[1][0])
 
 
 if __name__ == '__main__':

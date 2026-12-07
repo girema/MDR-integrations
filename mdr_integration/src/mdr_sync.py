@@ -173,7 +173,9 @@ class MDRSync():
             self.logger.info(f'incident update found. incident_id = {incident_id}, update_time = {update_time}')
             self.push_updates(f'update_incident_{file_id}', update_time, incident_data)
             self.logger.info(f'incident update details found. incident_id = {incident_id}, incident_nymber = {str(incident_number)}, update_time = {update_time}')
-            self.push_updates(f'incident_updates_{incident_number}_{file_id}', update_time, history)
+            self.push_updates(f'incident_updates_{incident_number}_{file_id}', update_time, [
+                {**record, 'incident_id': incident_id} for record in history
+            ])
         # Check updates in attachments
         for attachment in attachments: 
             if attachment['creation_time'] > last_check:  # attachment['was_read'] == False

@@ -3,6 +3,7 @@ import time
 import glob
 import logging
 import json
+import re
 from typing import Optional, Dict, Any, List
 
 from src.kuma_api import KUMA_API
@@ -68,7 +69,9 @@ class KUMA():
                 if self.create_incident(read_file(update_file)):
                     self.set_update_as_processed(update_file)
             if 'incident_updates' in update_file:
-                if self.update_incident(read_file(update_file)):
+                match = re.search(r'_incident_updates_(\d+)(?:_|\.)', os.path.basename(update_file))
+                incident_number = int(match[1]) if match else None
+                if self.update_incident(read_file(update_file), incident_number):
                     self.set_update_as_processed(update_file)
             if '-update_incident' in update_file:
                 if self.update_incident(read_file(update_file)):
@@ -125,12 +128,16 @@ class KUMA():
         return False
 
 
-    def update_incident(self, data):
-        changed_ats = sorted([ ent['changed_at'] for ent in data ])
-        incident_number = False
+    def update_incident(self, data, incident_number=None):
+        updates = sorted(data, key=lambda update: update['changed_at'])
+        if incident_number is None:
+            for update in updates:
+                details = update['entity'].get('incident_details')
+                if details and 'incident_number' in details:
+                    incident_number = details['incident_number']
+                    break
         result = True
-        for changed_at in changed_ats:
-            update = [ u for u in data if u['changed_at'] == changed_at][0]
+        for update in updates:
             for entity in update['entity']:
                 if entity == 'incident_details':
                     incident_number = update['entity'][entity]['incident_number']
