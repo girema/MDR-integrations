@@ -3,10 +3,9 @@ import json
 import time
 import re
 import logging
-import os
-import tempfile
 from typing import Optional, Dict, Any, List, Union
 
+from src.atomic_file import write_atomic
 from src.mdr_api import MDRConsole
 
 class MDRSync():
@@ -44,25 +43,6 @@ class MDRSync():
         return access_token
 
 
-    @staticmethod
-    def write_atomic(path, data, file_extension='json'):
-        directory = os.path.dirname(path)
-        with tempfile.NamedTemporaryFile(
-            mode='w', encoding='utf-8', dir=directory, delete=False
-        ) as output:
-            try:
-                if file_extension == 'csv':
-                    output.write(data)
-                else:
-                    json.dump(data, output)
-                output.flush()
-                os.fsync(output.fileno())
-                output.close()
-                os.replace(output.name, path)
-            finally:
-                if os.path.exists(output.name):
-                    os.unlink(output.name)
-
     def get_last_check(self):
         try:
             with open(f'{self.token_dir}/.last_check', encoding='utf-8') as checkpoint:
@@ -74,34 +54,80 @@ class MDRSync():
             return {'timestamp': state + 1, 'incident_ids': [], 'history_since': state}
         return state
 
+    def pending_incidents(self, query, timestamp, incident_ids):
+        page_size = min(self.max_incidents_at_time, 100)
+        incident_query = dict(query, min_update_time=timestamp)
+        paging = {'page_size': page_size, 'sort': 'update_time:asc'}
+        first_page = self.mdr.get_incidents_list(page=1, **paging, **incident_query)
+        pending = [
+            incident for incident in first_page
+            if incident['update_time'] != timestamp or incident['incident_id'] not in incident_ids
+        ]
+        if pending or len(first_page) < page_size:
+            return pending
+
+        # Offset pagination is confined to one timestamp. A record that moves
+        # out of this bucket cannot shift the offsets of later timestamps.
+        bucket = dict(incident_query, max_update_time=timestamp)
+        expected = self.mdr.get_incidents_count(**bucket)['count']
+        records = {}
+        for offset in range(0, expected, page_size):
+            page = self.mdr.get_incidents_list(
+                page=offset // page_size + 1, **paging, **bucket
+            )
+            if any(incident['update_time'] != timestamp for incident in page):
+                raise ValueError('MDR returned an incident outside the timestamp bucket')
+            records.update((incident['incident_id'], incident) for incident in page)
+        if len(records) != expected or self.mdr.get_incidents_count(**bucket)['count'] != expected:
+            raise RuntimeError('MDR timestamp bucket changed during paging; will retry')
+        pending = [incident for key, incident in records.items() if key not in incident_ids]
+        if pending:
+            return pending
+        if incident_query.get('max_update_time', timestamp + 1) <= timestamp:
+            return []
+        incident_query['min_update_time'] = timestamp + 1
+        return self.mdr.get_incidents_list(page=1, **paging, **incident_query)
+
     def get_incidents(self):
         state = self.get_last_check()
         timestamp = state['timestamp']
         incident_ids = set(state['incident_ids'])
         # Keep the same history lower bound until the current backlog is drained.
         history_since = state['history_since']
-        page_size = min(self.max_incidents_at_time, 100)
         query = dict(self.incident_filter or {})
-        query.update(min_update_time=timestamp, page_size=page_size, sort='update_time:asc')
-        page = 1
+        configured_minimum = query.pop('min_update_time', 1)
+        if configured_minimum > timestamp:
+            timestamp = configured_minimum
+            incident_ids.clear()
+        if query.get('max_update_time', timestamp) < timestamp:
+            return
+        # Paging and ordering belong to the cursor, not the configured filter.
+        for field in ('page', 'page_size', 'sort'):
+            query.pop(field, None)
         processed = 0
 
-        while True:
-            try:
-                incidents = self.mdr.get_incidents_list(page=page, **query)
+        try:
+            while processed < self.max_incidents_at_time:
+                incidents = self.pending_incidents(query, timestamp, incident_ids)
+                if not incidents:
+                    if processed or timestamp - 1 > history_since:
+                        write_atomic(f'{self.token_dir}/.last_check', {
+                            'timestamp': timestamp,
+                            'incident_ids': sorted(incident_ids),
+                            'history_since': max(history_since, timestamp - 1),
+                        })
+                    return
+                update_times = [incident['update_time'] for incident in incidents]
+                if update_times != sorted(update_times) or update_times[0] < timestamp:
+                    raise ValueError('MDR incident list is out of timestamp order')
                 for incident in incidents:
                     update_time = incident['update_time']
-                    incident_id = incident['incident_id']
-                    if update_time < timestamp or (
-                        update_time == timestamp and incident_id in incident_ids
-                    ):
-                        continue
                     self.parse_incident_updates(incident, history_since)
                     if update_time > timestamp:
                         timestamp = update_time
                         incident_ids.clear()
-                    incident_ids.add(incident_id)
-                    self.write_atomic(f'{self.token_dir}/.last_check', {
+                    incident_ids.add(incident['incident_id'])
+                    write_atomic(f'{self.token_dir}/.last_check', {
                         'timestamp': timestamp,
                         'incident_ids': sorted(incident_ids),
                         'history_since': history_since,
@@ -109,19 +135,8 @@ class MDRSync():
                     processed += 1
                     if processed == self.max_incidents_at_time:
                         return
-                if len(incidents) < page_size:
-                    if timestamp - 1 > history_since:
-                        self.write_atomic(f'{self.token_dir}/.last_check', {
-                            'timestamp': timestamp,
-                            'incident_ids': sorted(incident_ids),
-                            'history_since': max(history_since, timestamp - 1),
-                        })
-                    return
-                page += 1
-            except Exception:
-                self.logger.exception('Error while fetching or staging MDR incidents')
-                return
-
+        except Exception:
+            self.logger.exception('Error while fetching or staging MDR incidents')
 
     def get_comments(self, incident_id: str) -> Optional[str]:
         fields = ["author_name", "comment_id", "creation_time", "origin", "text", "was_read"]
@@ -142,14 +157,25 @@ class MDRSync():
             f.write(content)
             self.logger.info(f'file {filename} has been written to {self.data_dir}/files/{attachment_id}_{filename}')
 
-    def incident_history(self, incident_id: str, min_record_time: int) -> List[Dict[str, Any]]:
-        kwargs = {
-            'entity_type_page_size': 100,
-            'ignore_self': True,
-            'incident_id': incident_id,
-            'min_record_time': min_record_time
-        }
-        return self.mdr.get_incidents_history(**kwargs)
+    def incident_history(self, incident_id: str, min_record_time: int, max_record_time: int) -> List[Dict[str, Any]]:
+        history = []
+        page = 1
+        while True:
+            records = self.mdr.get_incidents_history(
+                entity_type_page_size=100,
+                ignore_self=True,
+                incident_id=incident_id,
+                min_record_time=max(1, min_record_time),
+                max_record_time=max_record_time,
+                page=page,
+            )
+            if not isinstance(records, list) or any(not isinstance(record, dict) for record in records):
+                raise ValueError('MDR incident history must contain a list of objects')
+            # Page size applies per entity type, so a short page can have a successor.
+            if not records:
+                return history
+            history.extend(records)
+            page += 1
 
     def parse_incident_updates(self, incident_data: Dict[str, Any], last_check: int) -> None:
         incident_id = incident_data['incident_id']
@@ -160,9 +186,7 @@ class MDRSync():
         attachments = incident_data.pop('attachments', []) or []
         comments = incident_data.pop('comments', []) or []
         responses = incident_data.pop('responses', []) or []
-        history = self.incident_history(incident_id, last_check)
-        if not isinstance(history, list):
-            raise ValueError('MDR incident history must be a list')
+        history = self.incident_history(incident_id, last_check, update_time)
         file_id = str(incident_id).encode('utf-8').hex()
         # Check if it's the new incident
         if creation_time == update_time or creation_time > last_check:
@@ -173,7 +197,9 @@ class MDRSync():
             self.logger.info(f'incident update found. incident_id = {incident_id}, update_time = {update_time}')
             self.push_updates(f'update_incident_{file_id}', update_time, incident_data)
             self.logger.info(f'incident update details found. incident_id = {incident_id}, incident_nymber = {str(incident_number)}, update_time = {update_time}')
-            self.push_updates(f'incident_updates_{incident_number}_{file_id}', update_time, history)
+            self.push_updates(f'incident_updates_{incident_number}_{file_id}', update_time, [
+                {**record, 'incident_id': incident_id} for record in history
+            ])
         # Check updates in attachments
         for attachment in attachments: 
             if attachment['creation_time'] > last_check:  # attachment['was_read'] == False
@@ -313,7 +339,7 @@ class MDRSync():
     def push_updates(self, update_type: str, timestamp: int, data: Dict[str, Any], file_extension: str = 'json') -> None:
         timestamp = str(timestamp)
         filename = f'{timestamp}_{update_type}.{file_extension}'
-        self.write_atomic(f'{self.data_dir}/{filename}', data, file_extension)
+        write_atomic(f'{self.data_dir}/{filename}', data, text=file_extension == 'csv')
         self.logger.info(f'An update has been written to {filename}')
 
 

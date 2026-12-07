@@ -4,6 +4,9 @@ import os
 import json
 
 
+HTTP_TIMEOUT = (5, 30)
+
+
 class MDRConsole():
 
     ASSETS_COUNT_PATH = "assets/count"
@@ -41,6 +44,7 @@ class MDRConsole():
             "url": f"{self.api_url}/{self.client_id}/{path}",
             "json": json_data,
             "verify": self.ssl_cert,
+            "timeout": HTTP_TIMEOUT,
         }
         if headers is not None:
             kwargs["headers"] = headers
@@ -53,7 +57,9 @@ class MDRConsole():
                 return resp.content
             return resp.json()
         else:
-            raise Exception(f'Request to {path}, HTTP code {str(resp.status_code)} - {resp.text}')
+            raise requests.HTTPError(
+                f'Request to {path}, HTTP code {resp.status_code} - {resp.text}', response=resp
+            )
 
 
     def get_access_token(self, refresh_token: str) -> str:
@@ -179,6 +185,8 @@ class MDRConsole():
         resp = requests.post(
             url = f"{self.api_url}/{self.client_id}/{path}",
             headers = headers,
+            timeout = HTTP_TIMEOUT,
+            verify = self.ssl_cert,
             files = {
                 'file': (
                     os.path.basename(kwargs['file']),
@@ -193,7 +201,9 @@ class MDRConsole():
         if resp.status_code == 200:
             return resp.json()
         else:
-            raise Exception(f'Request to {path}, HTTP code {str(resp.status_code)} - {resp.text}')
+            raise requests.HTTPError(
+                f'Request to {path}, HTTP code {resp.status_code} - {resp.text}', response=resp
+            )
 
 
     def comments_create(self, incident_id: str, text: str, **kwargs) -> Dict[str, Any]:

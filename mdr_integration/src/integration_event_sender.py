@@ -3,6 +3,8 @@ import time
 import glob
 import logging
 import json
+import hashlib
+import re
 from typing import Optional, Dict, Any, List
 
 from datetime import datetime
@@ -104,6 +106,17 @@ class EventSender():
         "entity_type":  {"leef": "entity_type", "cef":"cat"},	   # create
     }
 
+    MAPPING_INCIDENT_ATTACHMENT = {
+        'attachment_id': {'leef': 'attachment_id', 'cef': 'attachment_id'},
+        'full_name': {'leef': 'fname', 'cef': 'fname'},
+        'file_size': {'leef': 'fsize', 'cef': 'fsize'},
+        'author_name': {'leef': 'author', 'cef': 'author'},
+        'changed_at': {'leef': 'devTime', 'cef': 'devTime'},
+        'changed_by': {'leef': 'usrName', 'cef': 'usrName'},
+        'operation': {'leef': 'cat', 'cef': 'act'},
+        'entity_type': {'leef': 'entity_type', 'cef': 'cat'},
+    }
+
     CONSUMER_NAME = 'event_sender'
 
     def __init__(self, config):
@@ -115,6 +128,8 @@ class EventSender():
         if self.protocol not in ('tcp', 'udp'):
             raise ValueError('"protocol" option should be in ["tcp", "udp"]')
         self.format = config['event_sender'].get('format', 'raw').lower()
+        if self.format not in ('cef', 'leef', 'raw'):
+            raise ValueError('format must be CEF, LEEF, or raw')
         self.syslog_header = config['event_sender'].get('syslog_header', False)
         self.hostname = socket.getfqdn() or 'unknown'
         self.incident_timeout = config['event_sender']['modules']['incident'].get('timeout', 60)
@@ -170,29 +185,50 @@ class EventSender():
             sock.sendto(event.encode() + b'\n', self.server_address)
     
     def process_updates(self):
-
-        files = self.scan_folder()
-
         events = []
-        matched_files = []
-
-        for update_file in files:
-            if 'new_incident' in update_file:
+        completed_files = []
+        completed_records = set()
+        for path in self.scan_folder():
+            filename = os.path.basename(path)
+            if 'new_incident' in filename:
                 event_type = 'new_incident'
-            elif 'incident_updates' in update_file:
+            elif 'incident_updates' in filename:
                 event_type = 'incident_updates'
             else:
                 continue
 
-            event_data = self.read_file(update_file)
-            if isinstance(event_data, list):
-                for e in event_data:
-                    event = self.build_event(e, event_type)
-                    events.append(event)
-            elif isinstance(event_data, dict):
-                event = self.build_event(event_data, event_type)
-                events.append(event)
-            matched_files.append(update_file)
+            try:
+                data = self.read_file(path)
+            except (ValueError, OSError):
+                self.logger.exception('Cannot read staged event file %s; leaving it pending', filename)
+                continue
+
+            records = data if isinstance(data, list) else [data]
+            incident_id = (
+                self.history_incident_id(filename, records)
+                if event_type == 'incident_updates' else None
+            )
+            legacy = re.fullmatch(r'\d+_incident_updates_(\d+)\.json', filename)
+            incident_number = legacy[1] if legacy else None
+            sent_keys = set()
+            invalid = False
+            for index, record in enumerate(records):
+                digest = hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
+                key = f'{filename}:{index}:{digest}'
+                if key in self.processed_files:
+                    continue
+                try:
+                    events.append(self.build_event(record, event_type, incident_id, incident_number))
+                except ValueError as error:
+                    self.logger.warning('Staged event %s record %d is pending: %s', filename, index, error)
+                    invalid = True
+                else:
+                    sent_keys.add(key)
+
+            if invalid:
+                completed_records.update(sent_keys)
+            else:
+                completed_files.append(filename)
 
         if events:
             sock_type = socket.SOCK_STREAM if self.protocol == 'tcp' else socket.SOCK_DGRAM
@@ -200,21 +236,62 @@ class EventSender():
                 sock.settimeout(self.socket_timeout)
                 self.send_to(sock, events)
 
-        for update_file in matched_files:
-            self.set_update_as_processed(update_file)
+        if completed_files or completed_records:
+            completed_prefixes = {filename + ':' for filename in completed_files}
+            self.processed_files = {
+                key for key in self.processed_files
+                if key.partition(':')[0] + ':' not in completed_prefixes
+            } | set(completed_files) | completed_records
+            self.save_processed_state()
 
+    @staticmethod
+    def history_incident_id(filename, records):
+        # Files staged by the backlog fix already encode the parent ID in the name.
+        match = re.fullmatch(r'\d+_incident_updates_\d+_([0-9a-f]+)\.json', filename)
+        if match:
+            try:
+                return bytes.fromhex(match[1]).decode()
+            except ValueError:
+                pass
+        for record in records:
+            if not isinstance(record, dict):
+                continue
+            if record.get('incident_id'):
+                return record['incident_id']
+            entity = record.get('entity')
+            details = entity.get('incident_details') if isinstance(entity, dict) else None
+            if isinstance(details, dict) and details.get('incident_id'):
+                return details['incident_id']
+        return None
 
     def process_assets(self):
         raise ValueError('Assets forwarding is under development, please disable this feature in config... sorry')
 
-    def build_event(self, event_data, event_type):
+    def build_event(self, event_data, event_type, incident_id=None, incident_number=None):
+        if not isinstance(event_data, dict):
+            raise ValueError('expected a JSON object')
+        incident_id = event_data.get('incident_id') or incident_id
+        if incident_id is not None and not isinstance(incident_id, str):
+            raise ValueError('incident ID must be a string')
+        if not incident_id and not incident_number:
+            raise ValueError('missing incident ID')
+        if incident_id:
+            event_data = {**event_data, 'incident_id': incident_id}
+        else:
+            # Older comment-only history files may only carry the incident number.
+            event_data = {**event_data, 'incident_number': incident_number}
+
+        if event_type == 'incident_updates':
+            entity = event_data.get('entity')
+            if not isinstance(entity, dict) or not entity:
+                raise ValueError('missing incident update entity')
+            if any(not isinstance(value, dict) for value in entity.values()):
+                raise ValueError('expected incident update entity objects')
+
         if self.format == 'raw':
             return self.build_format_raw(event_data)
-        elif self.format == 'leef':
-            return self.build_event_format(event_data, event_type, self.format)
-        elif self.format == 'cef':
-            return self.build_event_format(event_data, event_type, self.format)
-    
+        return self.build_event_format(event_data, event_type, self.format)
+
 
     def build_format_raw(self, event):
         return json.dumps(event)
@@ -278,19 +355,32 @@ class EventSender():
             operation_type = {
                 'incident_details': self.MAPPING_INCIDENT_DETAILS,
                 'incident_comment': self.MAPPING_INCIDENT_COMMENT,
-                'incident_response': self.MAPPING_INCIDENT_RESPONSE
+                'incident_response': self.MAPPING_INCIDENT_RESPONSE,
+                'incident_attachment': self.MAPPING_INCIDENT_ATTACHMENT,
             }
-            for ot_type, ot_mapping in operation_type.items():
-                if ot_type in event['entity']:
-                    mapping = ot_mapping
-                    event['entity'][ot_type]['entity_type'] = ot_type
-                    event['entity'][ot_type]['changed_at'] = event['changed_at']
-                    event['entity'][ot_type]['changed_by'] = event['changed_by']
-                    event['entity'][ot_type]['operation'] = event['operation']
-                    event = event['entity'][ot_type]
+            for entity_type, entity_mapping in operation_type.items():
+                if entity_type in event['entity']:
+                    mapping = {
+                        **entity_mapping,
+                        'incident_id': {'cef': 'inc_id', 'leef': 'inc_id'},
+                        'incident_number': {'cef': 'inc_n', 'leef': 'inc_n'},
+                    }
+                    event = {
+                        **event['entity'][entity_type],
+                        'entity_type': entity_type,
+                        **{
+                            key: event[key] for key in
+                            ('changed_at', 'changed_by', 'operation', 'incident_id', 'incident_number')
+                            if key in event
+                        },
+                    }
                     break
+            else:
+                raise ValueError('unsupported incident update entity')
         for mdr_key, format_key in mapping.items():
-            value = event[mdr_key]
+            value = event.get(mdr_key)
+            if value is None:
+                continue
             if isinstance(value, int) or isinstance(value, bool):
                 value = str(value)
             elif isinstance(value, list) or isinstance(value, dict):
@@ -308,11 +398,6 @@ class EventSender():
             message = self.event_get_syslog_header() + message
             
         return message
-
-
-    def set_update_as_processed(self, filename):
-        self.processed_files.add(os.path.basename(filename))
-        self.save_processed_state()
 
 
     def run(self, logging_queue, logging_configurer):
